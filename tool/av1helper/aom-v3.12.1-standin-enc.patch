@@ -1,0 +1,153 @@
+diff --git a/av1/encoder/encodeframe.c b/av1/encoder/encodeframe.c
+index 215b571..3e6de02 100644
+--- a/av1/encoder/encodeframe.c
++++ b/av1/encoder/encodeframe.c
+@@ -774,6 +774,7 @@ static int sb_qp_sweep(AV1_COMP *const cpi, ThreadData *td,
+  * Conducts partition search for a superblock, based on rate-distortion costs,
+  * from scratch or adjusting from a pre-calculated partition pattern.
+  */
++int idr_field_active(const AV1_COMMON *cm);
+ static inline void encode_rd_sb(AV1_COMP *cpi, ThreadData *td,
+                                 TileDataEnc *tile_data, TokenExtra **tp,
+                                 const int mi_row, const int mi_col,
+@@ -822,11 +823,12 @@ static inline void encode_rd_sb(AV1_COMP *cpi, ThreadData *td,
+ #endif
+   }
+ #if !CONFIG_REALTIME_ONLY
+-  else if (sf->part_sf.partition_search_type == FIXED_PARTITION || seg_skip) {
++  else if (sf->part_sf.partition_search_type == FIXED_PARTITION || seg_skip ||
++           idr_field_active(cm)) {
+     // partition search by adjusting a fixed-size partition
+     av1_set_offsets(cpi, tile_info, x, mi_row, mi_col, sb_size);
+-    const BLOCK_SIZE bsize =
+-        seg_skip ? sb_size : sf->part_sf.fixed_partition_size;
++    const BLOCK_SIZE bsize = idr_field_active(cm) ? BLOCK_8X8
++        : seg_skip ? sb_size : sf->part_sf.fixed_partition_size;
+     av1_set_fixed_partitioning(cpi, tile_info, mi, mi_row, mi_col, bsize);
+     td->pc_root = av1_alloc_pc_tree_node(sb_size);
+     if (!td->pc_root)
+diff --git a/av1/encoder/partition_search.c b/av1/encoder/partition_search.c
+index 53c14fc..ff972c9 100644
+--- a/av1/encoder/partition_search.c
++++ b/av1/encoder/partition_search.c
+@@ -31,6 +31,8 @@
+ #include "av1/encoder/motion_search_facade.h"
+ #include "av1/encoder/nonrd_opt.h"
+ #include "av1/encoder/partition_search.h"
++#include "av1/encoder/rdopt.h"
++#include "av1/encoder/rdopt_utils.h"
+ #include "av1/encoder/partition_strategy.h"
+ #include "av1/encoder/reconinter_enc.h"
+ #include "av1/encoder/tokenize.h"
+@@ -827,6 +829,101 @@ static inline void wait_for_top_right_sb(AV1EncRowMultiThreadInfo *enc_row_mt,
+  * rd_cost. If no valid mode leading to rd_cost <= best_rd, the status will be
+  * signalled by an INT64_MAX rd_cost->rdcost.
+  */
++/* ---- idrcut inter-spike: IDR_FIELD=file (7-byte records of the decoder's
++ * RP_MVS dump: int8 label, int16 row, int16 col, flags, mode, per 8x8 in
++ * raster order) forces every block of an inter frame: label > 0 -> single
++ * reference NEWMV with that label and vector, else DC intra. */
++static uint8_t *idr_field;
++static long idr_field_len = -1;
++int idr_field_active(const AV1_COMMON *cm) {
++  if (idr_field_len < 0) {
++    idr_field_len = 0;
++    const char *f = getenv("IDR_FIELD");
++    if (f) {
++      FILE *fp = fopen(f, "rb");
++      if (fp) {
++        fseek(fp, 0, SEEK_END);
++        idr_field_len = ftell(fp);
++        fseek(fp, 0, SEEK_SET);
++        idr_field = (uint8_t *)malloc(idr_field_len);
++        if (fread(idr_field, 1, idr_field_len, fp) != (size_t)idr_field_len)
++          idr_field_len = 0;
++        fclose(fp);
++      }
++    }
++  }
++  return idr_field_len > 0 && !frame_is_intra_only(cm);
++}
++static void idr_force_block(AV1_COMP *cpi, MACROBLOCK *x, int mi_row,
++                            int mi_col, BLOCK_SIZE bsize,
++                            PICK_MODE_CONTEXT *ctx, RD_STATS *rd_cost) {
++  AV1_COMMON *const cm = &cpi->common;
++  MACROBLOCKD *const xd = &x->e_mbd;
++  MB_MODE_INFO *mbmi = xd->mi[0];
++  const int cols8 = (cm->mi_params.mi_cols + 1) >> 1;
++  const long i = (long)(mi_row >> 1) * cols8 + (mi_col >> 1);
++  int label = -1, row = 0, col = 0;
++  if (i * 7 + 7 <= idr_field_len) {
++    const uint8_t *r = idr_field + i * 7;
++    label = (int8_t)r[0];
++    row = (int16_t)(r[1] | (r[2] << 8));
++    col = (int16_t)(r[3] | (r[4] << 8));
++  }
++  mbmi->bsize = bsize;
++  mbmi->skip_txfm = 0;
++  mbmi->skip_mode = 0;
++  mbmi->tx_size = TX_4X4;
++  for (int k = 0; k < INTER_TX_SIZE_BUF_LEN; k++) mbmi->inter_tx_size[k] = TX_4X4;
++  mbmi->palette_mode_info.palette_size[0] = 0;
++  mbmi->palette_mode_info.palette_size[1] = 0;
++  mbmi->filter_intra_mode_info.use_filter_intra = 0;
++  mbmi->angle_delta[0] = mbmi->angle_delta[1] = 0;
++  mbmi->use_intrabc = 0;
++  mbmi->motion_mode = SIMPLE_TRANSLATION;
++  mbmi->interintra_mode = (INTERINTRA_MODE)(II_SMOOTH_PRED + 1);
++  mbmi->use_wedge_interintra = 0;
++  mbmi->interinter_comp.type = COMPOUND_AVERAGE;
++  mbmi->comp_group_idx = 0;
++  mbmi->compound_idx = 1;
++  mbmi->ref_mv_idx = 0;
++  mbmi->num_proj_ref = 0;
++  mbmi->interp_filters = av1_broadcast_interp_filter(
++      cm->features.interp_filter == SWITCHABLE ? EIGHTTAP_REGULAR
++                                               : cm->features.interp_filter);
++  mbmi->ref_frame[1] = NONE_FRAME;
++  if (label > 0 && label <= ALTREF_FRAME) {
++    mbmi->ref_frame[0] = (MV_REFERENCE_FRAME)label;
++    mbmi->mode = NEWMV;
++    mbmi->uv_mode = UV_DC_PRED;
++    mbmi->mv[0].as_mv.row = (int16_t)row;
++    mbmi->mv[0].as_mv.col = (int16_t)col;
++    mbmi->mv[1].as_int = 0;
++  } else {
++    mbmi->ref_frame[0] = INTRA_FRAME;
++    mbmi->mode = DC_PRED;
++    mbmi->uv_mode = UV_DC_PRED;
++    mbmi->cfl_alpha_signs = 0;
++    mbmi->cfl_alpha_idx = 0;
++    mbmi->mv[0].as_int = mbmi->mv[1].as_int = 0;
++  }
++  MB_MODE_INFO_EXT *const mbmi_ext = &x->mbmi_ext;
++  const MV_REFERENCE_FRAME rf = mbmi->ref_frame[0];
++  av1_find_mv_refs(cm, xd, mbmi, rf, mbmi_ext->ref_mv_count, xd->ref_mv_stack,
++                   xd->weight, NULL, mbmi_ext->global_mvs,
++                   mbmi_ext->mode_context);
++  av1_copy_usable_ref_mv_stack_and_weight(xd, mbmi_ext, rf);
++  av1_copy_mbmi_ext_to_mbmi_ext_frame(&ctx->mbmi_ext_best, mbmi_ext,
++                                      av1_ref_frame_type(mbmi->ref_frame));
++  ctx->mic = *mbmi;
++  memset(ctx->blk_skip, 0, sizeof(ctx->blk_skip[0]) * ctx->num_4x4_blk);
++  memset(ctx->tx_type_map, DCT_DCT, sizeof(ctx->tx_type_map[0]) * ctx->num_4x4_blk);
++  ctx->skippable = 0;
++  ctx->rd_stats.skip_txfm = 0;
++  rd_cost->rate = 1;
++  rd_cost->dist = 0;
++  rd_cost->rdcost = 1;
++}
++
+ static void pick_sb_modes(AV1_COMP *const cpi, TileDataEnc *tile_data,
+                           MACROBLOCK *const x, int mi_row, int mi_col,
+                           RD_STATS *rd_cost, PARTITION_TYPE partition,
+@@ -947,6 +1044,9 @@ static void pick_sb_modes(AV1_COMP *const cpi, TileDataEnc *tile_data,
+ #endif
+   }
+ 
++  if (idr_field_active(cm))
++    idr_force_block(cpi, x, mi_row, mi_col, bsize, ctx, rd_cost);
++
+   // Examine the resulting rate and for AQ mode 2 make a segment choice.
+   if (rd_cost->rate != INT_MAX && aq_mode == COMPLEXITY_AQ &&
+       bsize >= BLOCK_16X16) {

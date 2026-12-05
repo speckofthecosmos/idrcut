@@ -1,0 +1,49 @@
+diff --git a/av1/encoder/encoder.c b/av1/encoder/encoder.c
+index 87f2515..42f7001 100644
+--- a/av1/encoder/encoder.c
++++ b/av1/encoder/encoder.c
+@@ -1920,6 +1920,12 @@ void av1_set_screen_content_options(AV1_COMP *cpi, FeatureFlags *features) {
+   const AV1_COMMON *const cm = &cpi->common;
+   const MACROBLOCKD *const xd = &cpi->td.mb.e_mbd;
+ 
++  /* inter-spike stand-in writer: the re-written header says allow_screen_content_tools = 0 */
++  if (getenv("IDR_FIELD") && cm->seq_params->force_screen_content_tools == 2) {
++    features->allow_screen_content_tools = features->allow_intrabc = 0;
++    return;
++  }
++
+   if (cm->seq_params->force_screen_content_tools != 2) {
+     features->allow_screen_content_tools = features->allow_intrabc =
+         cm->seq_params->force_screen_content_tools;
+diff --git a/av1/encoder/speed_features.c b/av1/encoder/speed_features.c
+index 5bb77fc..c3544bd 100644
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <limits.h>
++#include <stdlib.h>
+ 
+ #include "av1/common/reconintra.h"
+ 
+@@ -2370,7 +2371,8 @@ void av1_set_speed_features_framesize_dependent(AV1_COMP *cpi, int speed) {
+       break;
+   }
+ 
+-  if (!cpi->ppi->seq_params_locked) {
++  /* inter-spike stand-in writer: keep the sequence header tools given on the command line */
++  if (!cpi->ppi->seq_params_locked && !getenv("IDR_FIELD")) {
+     cpi->common.seq_params->enable_masked_compound &=
+         !sf->inter_sf.disable_masked_comp;
+     cpi->common.seq_params->enable_interintra_compound &=
+@@ -2448,7 +2450,8 @@ void av1_set_speed_features_framesize_independent(AV1_COMP *cpi, int speed) {
+     }
+   }
+ 
+-  if (!cpi->ppi->seq_params_locked) {
++  /* inter-spike stand-in writer: keep the sequence header tools given on the command line */
++  if (!cpi->ppi->seq_params_locked && !getenv("IDR_FIELD")) {
+     cpi->common.seq_params->order_hint_info.enable_dist_wtd_comp &=
+         (sf->inter_sf.use_dist_wtd_comp_flag != DIST_WTD_COMP_DISABLED);
+     cpi->common.seq_params->enable_dual_filter &=

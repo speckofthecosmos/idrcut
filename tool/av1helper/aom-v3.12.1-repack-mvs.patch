@@ -1,0 +1,160 @@
+diff --git a/av1/common/mvref_common.c b/av1/common/mvref_common.c
+index e9d03cb..b690459 100644
+--- a/av1/common/mvref_common.c
++++ b/av1/common/mvref_common.c
+@@ -38,6 +38,14 @@ static inline void get_mv_projection(MV *output, MV ref, int num, int den) {
+   output->col = (int16_t)clamp(mv_col, clamp_min, clamp_max);
+ }
+ 
++/* idrcut inter-spike: per 8x8 entry of the saved field, how it was made
++ * (bit0 compound block, bit1 second reference kept over a kept first,
++ * bit2 block smaller than 8x8 in a dimension, bit3 a reference dropped for
++ * REFMVS_LIMIT, bit4 a reference dropped for ref_frame_side != 0, bits 5-7
++ * the block's y mode bucket: 0 intra, 1 NEARESTMV/NEARMV/GLOBALMV single,
++ * 2 NEWMV single, 3 compound), and the block's interp/motion mode. */
++uint8_t *rp_mvflags;
++uint8_t *rp_mvmode;
+ void av1_copy_frame_mvs(const AV1_COMMON *const cm,
+                         const MB_MODE_INFO *const mi, int mi_row, int mi_col,
+                         int x_mis, int y_mis) {
+@@ -53,19 +61,38 @@ void av1_copy_frame_mvs(const AV1_COMMON *const cm,
+     for (w = 0; w < x_mis; w++) {
+       mv->ref_frame = NONE_FRAME;
+       mv->mv.as_int = 0;
++      int fl = 0, kept = 0;
++      const int comp = mi->ref_frame[1] > INTRA_FRAME;
++      if (comp) fl |= 1;
++      if (mi_size_wide[mi->bsize] < 2 || mi_size_high[mi->bsize] < 2) fl |= 4;
+ 
+       for (int idx = 0; idx < 2; ++idx) {
+         MV_REFERENCE_FRAME ref_frame = mi->ref_frame[idx];
+         if (ref_frame > INTRA_FRAME) {
+           int8_t ref_idx = cm->ref_frame_side[ref_frame];
+-          if (ref_idx) continue;
++          if (ref_idx) { fl |= 16; continue; }
+           if ((abs(mi->mv[idx].as_mv.row) > REFMVS_LIMIT) ||
+-              (abs(mi->mv[idx].as_mv.col) > REFMVS_LIMIT))
++              (abs(mi->mv[idx].as_mv.col) > REFMVS_LIMIT)) {
++            fl |= 8;
+             continue;
++          }
++          if (kept) fl |= 2;
++          kept = 1;
+           mv->ref_frame = ref_frame;
+           mv->mv.as_int = mi->mv[idx].as_int;
+         }
+       }
++      {
++        int b = 0;
++        if (mi->ref_frame[0] > INTRA_FRAME)
++          b = comp ? 3 : (mi->mode == NEWMV ? 2 : 1);
++        fl |= b << 5;
++      }
++      if (rp_mvflags) {
++        const ptrdiff_t o = mv - cm->cur_frame->mvs;
++        rp_mvflags[o] = (uint8_t)fl;
++        rp_mvmode[o] = (uint8_t)(mi->motion_mode | (mi->mode << 2));
++      }
+       mv++;
+     }
+     frame_mvs += frame_mvs_stride;
+diff --git a/av1/decoder/decodeframe.c b/av1/decoder/decodeframe.c
+index aa7aa95..3a124ca 100644
+--- a/av1/decoder/decodeframe.c
++++ b/av1/decoder/decodeframe.c
+@@ -1490,6 +1490,79 @@ static void rp_tile_end(void) {
+ }
+ /* ---- end of repack spike state ---------------------------------------- */
+ 
++/* ---- idrcut inter-spike: RP_MVS=dir writes, per decoded frame (decode
++ * index k), mvsK.txt (header fields) and mvsK.bin (per 8x8 entry of the saved
++ * field: int8 ref_frame, int16 row, int16 col, uint8 flags, uint8 mode). */
++extern uint8_t *rp_mvflags;
++extern uint8_t *rp_mvmode;
++static int rp_mvs_idx = -1;
++static void rp_mvs_alloc(void) {
++  if (!getenv("RP_MVS") || rp_mvflags) return;
++  rp_mvflags = (uint8_t *)calloc(1 << 22, 1);
++  rp_mvmode = (uint8_t *)calloc(1 << 22, 1);
++}
++static void rp_mvs_dump(AV1Decoder *pbi) {
++  const char *dir = getenv("RP_MVS");
++  if (!dir) return;
++  AV1_COMMON *const cm = &pbi->common;
++  rp_mvs_idx++;
++  char name[1024];
++  const int rows = (cm->mi_params.mi_rows + 1) >> 1;
++  const int cols = (cm->mi_params.mi_cols + 1) >> 1;
++  snprintf(name, sizeof(name), "%s/mvs%05d.txt", dir, rp_mvs_idx);
++  FILE *fp = fopen(name, "w");
++  fprintf(fp,
++          "idx=%d type=%d show=%d order_hint=%d refresh=%d rows8=%d cols8=%d "
++          "hp=%d intmv=%d ref_mvs=%d seq_ref_mvs=%d bitdepth=%d sct=%d "
++          "switchable=%d interp=%d",
++          rp_mvs_idx, cm->current_frame.frame_type, cm->show_frame,
++          (int)cm->current_frame.order_hint,
++          (int)cm->current_frame.refresh_frame_flags, rows, cols,
++          cm->features.allow_high_precision_mv,
++          cm->features.cur_frame_force_integer_mv,
++          cm->features.allow_ref_frame_mvs,
++          cm->seq_params->order_hint_info.enable_ref_frame_mvs,
++          cm->seq_params->bit_depth, cm->features.allow_screen_content_tools,
++          cm->features.switchable_motion_mode,
++          (int)cm->features.interp_filter);
++  if (!frame_is_intra_only(cm)) {
++    fprintf(fp, " refslot=");
++    for (int r = LAST_FRAME; r <= ALTREF_FRAME; r++)
++      fprintf(fp, "%s%d", r == LAST_FRAME ? "" : ",",
++              cm->remapped_ref_idx[r - LAST_FRAME]);
++    fprintf(fp, " refoh=");
++    for (int r = LAST_FRAME; r <= ALTREF_FRAME; r++)
++      fprintf(fp, "%s%d", r == LAST_FRAME ? "" : ",",
++              (int)cm->cur_frame->ref_order_hints[r - LAST_FRAME]);
++    fprintf(fp, " side=");
++    for (int r = LAST_FRAME; r <= ALTREF_FRAME; r++)
++      fprintf(fp, "%s%d", r == LAST_FRAME ? "" : ",", cm->ref_frame_side[r]);
++  }
++  fprintf(fp, "\n");
++  fclose(fp);
++  if (!cm->cur_frame->mvs || frame_is_intra_only(cm) ||
++      !cm->seq_params->order_hint_info.enable_ref_frame_mvs)
++    return;
++  snprintf(name, sizeof(name), "%s/mvs%05d.bin", dir, rp_mvs_idx);
++  fp = fopen(name, "wb");
++  const int stride = (cm->mi_params.mi_cols + 1) >> 1;
++  for (int r = 0; r < rows; r++)
++    for (int c = 0; c < cols; c++) {
++      const MV_REF *m = cm->cur_frame->mvs + r * stride + c;
++      uint8_t rec[7];
++      rec[0] = (uint8_t)(int8_t)m->ref_frame;
++      rec[1] = (uint8_t)(m->mv.as_mv.row & 255);
++      rec[2] = (uint8_t)((m->mv.as_mv.row >> 8) & 255);
++      rec[3] = (uint8_t)(m->mv.as_mv.col & 255);
++      rec[4] = (uint8_t)((m->mv.as_mv.col >> 8) & 255);
++      rec[5] = rp_mvflags[r * stride + c];
++      rec[6] = rp_mvmode[r * stride + c];
++      fwrite(rec, 1, 7, fp);
++    }
++  fclose(fp);
++  memset(rp_mvflags, 0, (size_t)rows * stride);
++}
++
+ static inline void setup_bool_decoder(
+     MACROBLOCKD *const xd, const uint8_t *data, const uint8_t *data_end,
+     const size_t read_size, struct aom_internal_error_info *error_info,
+@@ -5293,6 +5366,7 @@ uint32_t av1_decode_frame_headers_and_setup(AV1Decoder *pbi,
+   }
+   xd->global_motion = cm->global_motion;
+ 
++  rp_mvs_alloc();
+   read_uncompressed_header(pbi, rb);
+   rp_hdr_bits = (int)rb->bit_offset;
+ 
+@@ -5564,6 +5638,7 @@ void av1_decode_tg_tiles_and_wrapup(AV1Decoder *pbi, const uint8_t *data,
+   if (!tiles->large_scale) {
+     cm->cur_frame->frame_context = *cm->fc;
+   }
++  rp_mvs_dump(pbi);
+   if (rp_on) {
+     cm->cur_frame->rp_frame_context = rp_fc;
+     int slots = 0;

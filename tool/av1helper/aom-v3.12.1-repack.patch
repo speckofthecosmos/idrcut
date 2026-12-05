@@ -1,0 +1,368 @@
+diff --git a/aom_dsp/aom_dsp.cmake b/aom_dsp/aom_dsp.cmake
+index 33d9713..623750e 100644
+--- a/aom_dsp/aom_dsp.cmake
++++ b/aom_dsp/aom_dsp.cmake
+@@ -152,6 +152,8 @@ if(CONFIG_AV1_DECODER)
+               "${AOM_ROOT}/aom_dsp/binary_codes_reader.c"
+               "${AOM_ROOT}/aom_dsp/binary_codes_reader.h"
+               "${AOM_ROOT}/aom_dsp/bitreader.c"
++            "${AOM_ROOT}/aom_dsp/bitwriter.c"
++            "${AOM_ROOT}/aom_dsp/entenc.c"
+               "${AOM_ROOT}/aom_dsp/bitreader.h" "${AOM_ROOT}/aom_dsp/entdec.c"
+               "${AOM_ROOT}/aom_dsp/entdec.h")
+ endif()
+diff --git a/aom_dsp/bitreader.c b/aom_dsp/bitreader.c
+index 2c63c99..a60da05 100644
+--- a/aom_dsp/bitreader.c
++++ b/aom_dsp/bitreader.c
+@@ -10,6 +10,8 @@
+  */
+ 
+ #include "aom_dsp/bitreader.h"
++void (*rp_sym_hook)(aom_cdf_prob *cdf, int symb, int nsymbs, int upd) = 0;
++void (*rp_bool_hook)(int bit, int p) = 0;
+ 
+ int aom_reader_init(aom_reader *r, const uint8_t *buffer, size_t size) {
+   if (size && !buffer) {
+diff --git a/aom_dsp/bitreader.h b/aom_dsp/bitreader.h
+index cd4716b..058c5cd 100644
+--- a/aom_dsp/bitreader.h
++++ b/aom_dsp/bitreader.h
+@@ -65,6 +65,9 @@ struct aom_reader {
+ };
+ 
+ typedef struct aom_reader aom_reader;
++/* idrcut repack spike: called for every decoded symbol */
++extern void (*rp_sym_hook)(aom_cdf_prob *cdf, int symb, int nsymbs, int upd);
++extern void (*rp_bool_hook)(int bit, int p);
+ 
+ int aom_reader_init(aom_reader *r, const uint8_t *buffer, size_t size);
+ 
+@@ -104,6 +107,7 @@ static inline void aom_update_symb_counts(const aom_reader *r, int is_binary) {
+ static inline int aom_read_(aom_reader *r, int prob ACCT_STR_PARAM) {
+   int p = (0x7FFFFF - (prob << 15) + prob) >> 8;
+   int bit = od_ec_decode_bool_q15(&r->ec, p);
++  if (rp_bool_hook) rp_bool_hook(bit, p);
+ 
+ #if CONFIG_BITSTREAM_DEBUG
+   {
+@@ -221,6 +225,7 @@ static inline int aom_read_symbol_(aom_reader *r, aom_cdf_prob *cdf,
+                                    int nsymbs ACCT_STR_PARAM) {
+   int ret;
+   ret = aom_read_cdf(r, cdf, nsymbs, ACCT_STR_NAME);
++  if (rp_sym_hook) rp_sym_hook(cdf, ret, nsymbs, r->allow_update_cdf);
+   if (r->allow_update_cdf) update_cdf(cdf, ret, nsymbs);
+   return ret;
+ }
+diff --git a/av1/common/av1_common_int.h b/av1/common/av1_common_int.h
+index 99ca541..01e036d 100644
+--- a/av1/common/av1_common_int.h
++++ b/av1/common/av1_common_int.h
+@@ -169,6 +169,7 @@ typedef struct RefCntBuffer {
+   int8_t mode_deltas[MAX_MODE_LF_DELTAS];
+ 
+   FRAME_CONTEXT frame_context;
++  FRAME_CONTEXT rp_frame_context; /* idrcut repack spike: shadow tables */
+ } RefCntBuffer;
+ 
+ typedef struct BufferPool {
+diff --git a/av1/decoder/decodeframe.c b/av1/decoder/decodeframe.c
+index cbf5e91..17c4f61 100644
+--- a/av1/decoder/decodeframe.c
++++ b/av1/decoder/decodeframe.c
+@@ -10,6 +10,9 @@
+  */
+ 
+ #include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <stdbool.h>
+ #include <stddef.h>
+ 
+@@ -1221,6 +1224,8 @@ static inline void decode_block(AV1Decoder *const pbi, ThreadData *const td,
+   decode_token_recon_block(pbi, td, r, bsize);
+ }
+ 
++static void rp_gather(int vert, aom_cdf_prob *partition_cdf,
++                      const aom_cdf_prob *real, BLOCK_SIZE bsize, int bit);
+ static PARTITION_TYPE read_partition(MACROBLOCKD *xd, int mi_row, int mi_col,
+                                      aom_reader *r, int has_rows, int has_cols,
+                                      BLOCK_SIZE bsize) {
+@@ -1239,14 +1244,18 @@ static PARTITION_TYPE read_partition(MACROBLOCKD *xd, int mi_row, int mi_col,
+     aom_cdf_prob cdf[2];
+     partition_gather_vert_alike(cdf, partition_cdf, bsize);
+     assert(cdf[1] == AOM_ICDF(CDF_PROB_TOP));
+-    return aom_read_cdf(r, cdf, 2, ACCT_STR) ? PARTITION_SPLIT : PARTITION_HORZ;
++    const int rp_bit = aom_read_cdf(r, cdf, 2, ACCT_STR);
++    rp_gather(1, partition_cdf, cdf, bsize, rp_bit);
++    return rp_bit ? PARTITION_SPLIT : PARTITION_HORZ;
+   } else {
+     assert(has_rows && !has_cols);
+     assert(bsize > BLOCK_8X8);
+     aom_cdf_prob cdf[2];
+     partition_gather_horz_alike(cdf, partition_cdf, bsize);
+     assert(cdf[1] == AOM_ICDF(CDF_PROB_TOP));
+-    return aom_read_cdf(r, cdf, 2, ACCT_STR) ? PARTITION_SPLIT : PARTITION_VERT;
++    const int rp_bit = aom_read_cdf(r, cdf, 2, ACCT_STR);
++    rp_gather(0, partition_cdf, cdf, bsize, rp_bit);
++    return rp_bit ? PARTITION_SPLIT : PARTITION_VERT;
+   }
+ }
+ 
+@@ -1399,6 +1408,88 @@ static inline void decode_partition(AV1Decoder *const pbi, ThreadData *const td,
+     update_ext_partition_context(xd, mi_row, mi_col, subsize, bsize, partition);
+ }
+ 
++/* ---- idrcut repack spike -------------------------------------------------
++ * A shadow set of probability tables follows the real one.  Every symbol the
++ * decoder reads is re-coded against the shadow tables by libaom's own range
++ * encoder.  RP_TARGET (decode index of a frame) makes that frame's shadow
++ * start from the default tables, as if primary_ref_frame were 7 (none).
++ * RP_OUT: directory for the re-coded tile data and log.txt. */
++#include "aom_dsp/bitwriter.h"
++static FRAME_CONTEXT rp_fc, rp_tctx;
++static const FRAME_CONTEXT *rp_base;
++static aom_writer rp_w;
++static uint8_t *rp_buf;
++static int rp_cut = -1, rp_hdr_bits;
++static int rp_idx = -1, rp_target = -2, rp_on, rp_prf_bitpos, rp_diff_in,
++           rp_ntiles;
++static long rp_nsym, rp_nbool, rp_orig_size, rp_new_size, rp_nuse_diff;
++static const char *rp_out;
++static void rp_sym(aom_cdf_prob *cdf, int symb, int nsymbs, int upd) {
++  const ptrdiff_t off = (const char *)cdf - (const char *)rp_base;
++  if (off < 0 || off >= (ptrdiff_t)sizeof(FRAME_CONTEXT)) {
++    fprintf(stderr, "rp: cdf outside tile context\n");
++    abort();
++  }
++  aom_cdf_prob *s = (aom_cdf_prob *)((char *)&rp_tctx + off);
++  /* a use where the shadow table (values or adaptation counter) differs */
++  if (memcmp(s, cdf, (nsymbs + 1) * sizeof(*s))) rp_nuse_diff++;
++  od_ec_encode_cdf_q15(&rp_w.ec, symb, s, nsymbs);
++  if (upd) update_cdf(s, symb, nsymbs);
++  rp_nsym++;
++}
++/* partition symbol at a frame edge: a 2-symbol table gathered from the
++ * partition table, read without adaptation and outside the tile context */
++static void rp_gather(int vert, aom_cdf_prob *partition_cdf,
++                      const aom_cdf_prob *real, BLOCK_SIZE bsize, int bit) {
++  if (!rp_sym_hook) return;
++  const ptrdiff_t off = (const char *)partition_cdf - (const char *)rp_base;
++  if (off < 0 || off >= (ptrdiff_t)sizeof(FRAME_CONTEXT)) abort();
++  const aom_cdf_prob *s = (const aom_cdf_prob *)((char *)&rp_tctx + off);
++  aom_cdf_prob cdf[2];
++  if (vert)
++    partition_gather_vert_alike(cdf, s, bsize);
++  else
++    partition_gather_horz_alike(cdf, s, bsize);
++  if (cdf[0] != real[0]) rp_nuse_diff++;
++  od_ec_encode_cdf_q15(&rp_w.ec, bit, cdf, 2);
++  rp_nsym++;
++}
++static void rp_bool(int bit, int p) {
++  od_ec_encode_bool_q15(&rp_w.ec, bit, p);
++  rp_nbool++;
++}
++static void rp_init(void) {
++  if (rp_target != -2) return;
++  rp_out = getenv("RP_OUT");
++  rp_target = getenv("RP_TARGET") ? atoi(getenv("RP_TARGET")) : -1;
++  rp_cut = getenv("RP_CUT") ? atoi(getenv("RP_CUT")) : -1;
++  rp_on = rp_out != NULL;
++  if (rp_on) rp_buf = (uint8_t *)malloc(1 << 24);
++}
++static void rp_tile_begin(const FRAME_CONTEXT *real, size_t size) {
++  if (!rp_on) return;
++  rp_tctx = rp_fc;
++  rp_base = real;
++  aom_start_encode(&rp_w, rp_buf);
++  rp_sym_hook = rp_sym;
++  rp_bool_hook = rp_bool;
++  rp_orig_size += (long)size;
++  rp_ntiles++;
++}
++static void rp_tile_end(void) {
++  if (!rp_on) return;
++  rp_sym_hook = 0;
++  rp_bool_hook = 0;
++  aom_stop_encode(&rp_w);
++  rp_new_size += rp_w.pos;
++  char name[1024];
++  snprintf(name, sizeof(name), "%s/f%05d.bin", rp_out, rp_idx);
++  FILE *fp = fopen(name, rp_ntiles == 1 ? "wb" : "ab");
++  fwrite(rp_buf, 1, rp_w.pos, fp);
++  fclose(fp);
++}
++/* ---- end of repack spike state ---------------------------------------- */
++
+ static inline void setup_bool_decoder(
+     MACROBLOCKD *const xd, const uint8_t *data, const uint8_t *data_end,
+     const size_t read_size, struct aom_internal_error_info *error_info,
+@@ -2884,7 +2975,9 @@ static const uint8_t *decode_tiles(AV1Decoder *pbi, const uint8_t *data,
+       td->dcb.xd.tile_ctx = &tile_data->tctx;
+ 
+       // decode tile
++      rp_tile_begin(&tile_data->tctx, tile_bs_buf->size);
+       decode_tile(pbi, td, row, col);
++      rp_tile_end();
+       aom_merge_corrupted_flag(&pbi->dcb.corrupted, td->dcb.corrupted);
+       if (pbi->dcb.corrupted)
+         aom_internal_error(&pbi->error, AOM_CODEC_CORRUPT_FRAME,
+@@ -4711,6 +4804,7 @@ static int read_uncompressed_header(AV1Decoder *pbi,
+       current_frame->frame_number = current_frame->order_hint;
+ 
+     if (!features->error_resilient_mode && !frame_is_intra_only(cm)) {
++      rp_prf_bitpos = (int)rb->bit_offset;
+       features->primary_ref_frame = aom_rb_read_literal(rb, PRIMARY_REF_BITS);
+     }
+   }
+@@ -5200,6 +5294,7 @@ uint32_t av1_decode_frame_headers_and_setup(AV1Decoder *pbi,
+   xd->global_motion = cm->global_motion;
+ 
+   read_uncompressed_header(pbi, rb);
++  rp_hdr_bits = (int)rb->bit_offset;
+ 
+   if (trailing_bits_present) av1_check_trailing_bits(pbi, rb);
+ 
+@@ -5244,6 +5339,87 @@ uint32_t av1_decode_frame_headers_and_setup(AV1Decoder *pbi,
+   } else {
+     *cm->fc = get_primary_ref_frame_buf(cm)->frame_context;
+   }
++  rp_init();
++  if (rp_on) {
++    rp_idx++;
++    rp_nsym = rp_nbool = rp_orig_size = rp_new_size = rp_nuse_diff = 0;
++    rp_ntiles = 0;
++    if (rp_idx == rp_cut) {
++      /* RP_CUT: a cut before this frame.  Every slot is taken to be rewritten
++       * by a lossless hidden frame (base_q_idx 0) with
++       * disable_frame_end_update_cdf = 1, so its shadow tables are the
++       * defaults for q index 0.  The slots' pictures and order hints are
++       * written out for the prefix (16-bit LE when high bit depth). */
++      FRAME_CONTEXT keep = *cm->fc;
++      const int q = cm->quant_params.base_qindex;
++      cm->quant_params.base_qindex = 0;
++      av1_default_coef_probs(cm);
++      av1_init_mode_probs(cm->fc);
++      av1_init_mv_probs(cm);
++      cm->fc->initialized = 1;
++      cm->quant_params.base_qindex = q;
++      char name[1024];
++      snprintf(name, sizeof(name), "%s/slots.txt", rp_out);
++      FILE *st = fopen(name, "w");
++      for (int i = 0; i < REF_FRAMES; i++) {
++        RefCntBuffer *b = cm->ref_frame_map[i];
++        if (!b) continue;
++        b->rp_frame_context = *cm->fc;
++        const YV12_BUFFER_CONFIG *y = &b->buf;
++        fprintf(st, "slot=%d buf=%d order_hint=%d type=%d w=%d h=%d uvw=%d uvh=%d hbd=%d showable=%d sample_bytes=%d\n",
++                i, (int)(b - cm->buffer_pool->frame_bufs), (int)b->order_hint,
++                (int)b->frame_type, y->y_crop_width, y->y_crop_height,
++                y->uv_crop_width, y->uv_crop_height,
++                (y->flags & YV12_FLAG_HIGHBITDEPTH) != 0,
++                (int)b->showable_frame,
++                (y->flags & YV12_FLAG_HIGHBITDEPTH) ? 2 : 1);
++        snprintf(name, sizeof(name), "%s/slot%d.yuv", rp_out, i);
++        FILE *fp = fopen(name, "wb");
++        if (y->flags & YV12_FLAG_HIGHBITDEPTH) {
++          /* 16-bit little-endian samples (yuv420p10le rows) */
++          const uint8_t *pl[3] = { y->y_buffer, y->u_buffer, y->v_buffer };
++          for (int k = 0; k < 3; k++) {
++            const uint16_t *s16 = CONVERT_TO_SHORTPTR(pl[k]);
++            const int st = k ? y->uv_stride : y->y_stride;
++            const int pw = k ? y->uv_crop_width : y->y_crop_width;
++            const int ph = k ? y->uv_crop_height : y->y_crop_height;
++            for (int r = 0; r < ph; r++)
++              for (int c = 0; c < pw; c++) {
++                const uint8_t le[2] = { (uint8_t)(s16[r * st + c] & 0xff),
++                                        (uint8_t)(s16[r * st + c] >> 8) };
++                fwrite(le, 1, 2, fp);
++              }
++          }
++        } else {
++          for (int r = 0; r < y->y_crop_height; r++)
++            fwrite(y->y_buffer + r * y->y_stride, 1, y->y_crop_width, fp);
++          for (int r = 0; r < y->uv_crop_height; r++)
++            fwrite(y->u_buffer + r * y->uv_stride, 1, y->uv_crop_width, fp);
++          for (int r = 0; r < y->uv_crop_height; r++)
++            fwrite(y->v_buffer + r * y->uv_stride, 1, y->uv_crop_width, fp);
++        }
++        fclose(fp);
++      }
++      fclose(st);
++      *cm->fc = keep;
++    }
++    if (cm->features.primary_ref_frame == PRIMARY_REF_NONE) {
++      rp_fc = *cm->default_frame_context;
++      rp_prf_bitpos = -1;
++    } else if (rp_idx == rp_target) {
++      /* the tables primary_ref_frame = none would give this frame */
++      FRAME_CONTEXT keep = *cm->fc;
++      av1_default_coef_probs(cm);
++      av1_init_mode_probs(cm->fc);
++      av1_init_mv_probs(cm);
++      cm->fc->initialized = 1;
++      rp_fc = *cm->fc;
++      *cm->fc = keep;
++    } else {
++      rp_fc = get_primary_ref_frame_buf(cm)->rp_frame_context;
++    }
++    rp_diff_in = memcmp(&rp_fc, cm->fc, sizeof(rp_fc)) != 0;
++  }
+   if (!cm->fc->initialized)
+     aom_internal_error(&pbi->error, AOM_CODEC_CORRUPT_FRAME,
+                        "Uninitialized entropy context.");
+@@ -5385,6 +5561,10 @@ void av1_decode_tg_tiles_and_wrapup(AV1Decoder *pbi, const uint8_t *data,
+       assert(pbi->context_update_tile_id < pbi->allocated_tiles);
+       *cm->fc = pbi->tile_data[pbi->context_update_tile_id].tctx;
+       av1_reset_cdf_symbol_counters(cm->fc);
++      if (rp_on) {
++        rp_fc = rp_tctx; /* single tile only; log.txt carries ntiles */
++        av1_reset_cdf_symbol_counters(&rp_fc);
++      }
+     }
+   } else {
+     aom_internal_error(&pbi->error, AOM_CODEC_CORRUPT_FRAME,
+@@ -5401,6 +5581,41 @@ void av1_decode_tg_tiles_and_wrapup(AV1Decoder *pbi, const uint8_t *data,
+   if (!tiles->large_scale) {
+     cm->cur_frame->frame_context = *cm->fc;
+   }
++  if (rp_on) {
++    cm->cur_frame->rp_frame_context = rp_fc;
++    int slots = 0;
++    for (int i = 0; i < REF_FRAMES; i++) {
++      /* slots as they will be after this frame's refresh */
++      const RefCntBuffer *b = (cm->current_frame.refresh_frame_flags >> i) & 1
++                                  ? cm->cur_frame
++                                  : cm->ref_frame_map[i];
++      if (b && memcmp(&b->frame_context, &b->rp_frame_context,
++                      sizeof(FRAME_CONTEXT)))
++        slots |= 1 << i;
++    }
++    int gm = 0;
++    for (int i = LAST_FRAME; i <= ALTREF_FRAME; i++)
++      gm |= cm->global_motion[i].wmtype != IDENTITY;
++    char name[1024];
++    snprintf(name, sizeof(name), "%s/log.txt", rp_out);
++    FILE *fp = fopen(name, rp_idx == 0 ? "w" : "a");
++    fprintf(fp,
++            "idx=%d type=%d show=%d prf=%d prf_bitpos=%d refresh_ctx=%d "
++            "disable_cdf_update=%d seg=%d ntiles=%d diff_in=%d diff_out=%d "
++            "slots_diff=0x%02x nsym=%ld nbool=%ld orig=%ld new=%ld nuse_diff=%ld ref_mvs=%d gm=%d w=%d h=%d hdr_bits=%d grain=%d order_hint=%d refresh=%d\n",
++            rp_idx, cm->current_frame.frame_type, cm->show_frame,
++            cm->features.primary_ref_frame, rp_prf_bitpos,
++            cm->features.refresh_frame_context == REFRESH_FRAME_CONTEXT_BACKWARD,
++            cm->features.disable_cdf_update, cm->seg.enabled, rp_ntiles,
++            rp_diff_in,
++            memcmp(&rp_fc, cm->fc, sizeof(rp_fc)) != 0, slots, rp_nsym,
++            rp_nbool, rp_orig_size, rp_new_size, rp_nuse_diff,
++            cm->features.allow_ref_frame_mvs, gm, cm->width, cm->height,
++            rp_hdr_bits, cm->seq_params->film_grain_params_present,
++            (int)cm->current_frame.order_hint,
++            (int)cm->current_frame.refresh_frame_flags);
++    fclose(fp);
++  }
+ 
+   if (cm->show_frame && !cm->seq_params->order_hint_info.enable_order_hint) {
+     ++cm->current_frame.frame_number;

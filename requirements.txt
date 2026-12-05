@@ -1,0 +1,4 @@
+# Versions the tool was tested with (Python 3.15.2, macOS on Apple silicon).
+av==19.0.2
+bitstring==4.4.0
+# bitstring 5.0.0 also works: identical output in 65 of 65 cases (validated, tool version 5).
